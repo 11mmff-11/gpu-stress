@@ -1,0 +1,468 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gpu-stress-test
+---
+# 手动创建 PV，绑定到 gensh-worker01
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: gpu-logs-pv
+spec:
+  capacity:
+    storage: 50Gi
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ""
+  local:
+    path: /data/gpu-logs
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - gensh-worker01
+---
+# 共享日志存储 PVC
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gpu-logs
+  namespace: gpu-stress-test
+spec:
+  storageClassName: ""
+  volumeName: gpu-logs-pv
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 50Gi
+---
+# ConfigMap: 推理脚本
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inference-script
+  namespace: gpu-stress-test
+data:
+  inference_loop.py: |
+    """
+    GPU 推理压测脚本 - 每块 GPU 独立跑 ResNet50 推理
+    """
+    import torch
+    import torchvision.models as models
+    import time
+    import os
+    import json
+    import signal
+    import sys
+    import threading
+    from datetime import datetime
+
+    BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "32"))
+    NUM_GPUS = int(os.environ.get("NUM_GPUS", "4"))
+    LOG_INTERVAL = int(os.environ.get("LOG_INTERVAL", "100"))
+    LOG_FILE = os.environ.get("LOG_FILE", "/workspace/logs/inference.jsonl")
+
+    running = True
+    lock = threading.Lock()
+    gpu_stats = {}
+
+    def signal_handler(sig, frame):
+        global running
+        print(f"\n[{datetime.now()}] Received signal {sig}, shutting down...")
+        running = False
+
+    signal.signal(signal.SIGTERM, signal_handler)
+    signal.signal(signal.SIGINT, signal_handler)
+
+    def gpu_worker(gpu_id):
+        torch.cuda.set_device(gpu_id)
+        model = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
+        model = model.cuda(gpu_id)
+        model.eval()
+        print(f"[{datetime.now()}] GPU {gpu_id}: model loaded")
+
+        iterations = 0
+        total_images = 0
+        start = time.time()
+
+        with torch.no_grad():
+            while running:
+                dummy_input = torch.randn(BATCH_SIZE, 3, 224, 224, device=f"cuda:{gpu_id}")
+                output = model(dummy_input)
+                _ = output.cpu()
+                iterations += 1
+                total_images += BATCH_SIZE
+
+                if iterations % LOG_INTERVAL == 0:
+                    elapsed = time.time() - start
+                    throughput = total_images / elapsed
+                    mem = {
+                        "allocated_gb": round(torch.cuda.memory_allocated(gpu_id) / 1024**3, 3),
+                        "reserved_gb": round(torch.cuda.memory_reserved(gpu_id) / 1024**3, 3),
+                        "peak_gb": round(torch.cuda.max_memory_allocated(gpu_id) / 1024**3, 3),
+                    }
+                    with lock:
+                        gpu_stats[gpu_id] = {"iterations": iterations, "throughput": throughput, "memory": mem}
+                    print(f"[{datetime.now()}] GPU {gpu_id}: iter={iterations} | {throughput:.1f} img/s | mem={mem['allocated_gb']:.2f}GB")
+
+        elapsed = time.time() - start
+        print(f"[{datetime.now()}] GPU {gpu_id}: done | {iterations} iters | {total_images/max(elapsed,1):.1f} img/s avg")
+
+    def log_writer():
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        while running:
+            time.sleep(30)
+            with lock:
+                if not gpu_stats:
+                    continue
+                log_entry = {
+                    "timestamp": datetime.now().isoformat(),
+                    "gpus": dict(gpu_stats),
+                }
+            with open(LOG_FILE, "a") as f:
+                f.write(json.dumps(log_entry) + "\n")
+
+    if __name__ == "__main__":
+        print("=" * 50)
+        print("GPU Inference Stress Test")
+        print("=" * 50)
+        available = torch.cuda.device_count()
+        print(f"Available GPUs: {available}")
+        if available < NUM_GPUS:
+            print(f"ERROR: need {NUM_GPUS} GPUs, only {available} available")
+            sys.exit(1)
+        for i in range(NUM_GPUS):
+            p = torch.cuda.get_device_properties(i)
+            print(f"  GPU {i}: {p.name} | {p.total_memory/1024**3:.1f}GB")
+
+        writer = threading.Thread(target=log_writer, daemon=True)
+        writer.start()
+
+        threads = []
+        for i in range(NUM_GPUS):
+            t = threading.Thread(target=gpu_worker, args=(i,))
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join()
+---
+# ConfigMap: ETL 脚本
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: etl-script
+  namespace: gpu-stress-test
+data:
+  etl_gpu.py: |
+    """
+    GPU 加速 ETL 压测脚本 - 多进程，每块 GPU 独立跑 cuDF pipeline
+    """
+    import multiprocessing as mp
+    import time
+    import os
+    import json
+    import signal
+    import sys
+    from datetime import datetime
+
+    NUM_GPUS = int(os.environ.get("NUM_GPUS", "4"))
+    ROWS_PER_BATCH = int(os.environ.get("ROWS_PER_BATCH", "10000000"))
+    LOG_INTERVAL = int(os.environ.get("LOG_INTERVAL", "10"))
+    LOG_FILE = os.environ.get("LOG_FILE", "/workspace/logs/etl.jsonl")
+
+    def gpu_worker(gpu_id, stop_event):
+        import cupy as cp
+        import cudf
+
+        cp.cuda.Device(gpu_id).use()
+        log_file = LOG_FILE.replace(".jsonl", f"_gpu{gpu_id}.jsonl")
+        os.makedirs(os.path.dirname(log_file), exist_ok=True)
+
+        N = ROWS_PER_BATCH
+        categories = cudf.Series(["food", "transport", "entertainment", "shopping", "health", "unknown"] * ((N // 6) + 1))[:N]
+        cities = cudf.Series(["Beijing", "Shanghai", "Shenzhen", "Guangzhou", "Hangzhou", "unknown"] * ((N // 6) + 1))[:N]
+
+        total_iters = 0
+        total_rows = 0
+        start = time.time()
+        print(f"[{datetime.now()}] GPU {gpu_id}: ETL worker started | rows_per_batch={N}", flush=True)
+
+        while not stop_event.is_set():
+            t0 = time.time()
+
+            user_id = cp.random.randint(1, 1000000, size=N, dtype=cp.int64)
+            timestamp = cp.random.randint(1672531200, 1735689600, size=N, dtype=cp.int64)
+            amount = cp.random.exponential(100, size=N).astype(cp.float32)
+            score = cp.random.normal(60, 20, size=N).astype(cp.float32)
+
+            df = cudf.DataFrame({
+                "user_id": cudf.Series(user_id),
+                "timestamp": cudf.Series(timestamp),
+                "amount": cudf.Series(amount),
+                "category": categories.copy(),
+                "city": cities.copy(),
+                "score": cudf.Series(score),
+            })
+
+            original = len(df)
+            df = df.drop_duplicates(subset=["user_id", "timestamp"])
+            dedup = len(df)
+            df = df[(df["amount"] >= 0) & (df["amount"] <= 50000)]
+            df = df[(df["score"] >= 0) & (df["score"] <= 100)]
+            filtered = len(df)
+            df["amount_log"] = cudf.Series(cp.log1p(cp.from_dlpack(df["amount"].to_dlpack())))
+            df["score_norm"] = (df["score"] - df["score"].mean()) / df["score"].std()
+            df["hour"] = (df["timestamp"] % 86400) // 3600
+            agg = df.groupby(["category", "city"]).agg({"amount": ["mean", "sum", "count"], "score": ["mean", "std"]})
+            df = df.sort_values(["user_id", "timestamp"])
+            del agg
+
+            total_iters += 1
+            total_rows += original
+
+            if total_iters % LOG_INTERVAL == 0:
+                elapsed = time.time() - start
+                throughput = total_rows / elapsed
+                mem = cp.cuda.Device(gpu_id).mem_info
+                used = (mem[1] - mem[0]) / 1024**3
+                log_entry = {
+                    "timestamp": datetime.now().isoformat(),
+                    "gpu": gpu_id,
+                    "iterations": total_iters,
+                    "total_rows": total_rows,
+                    "throughput_rows_per_sec": round(throughput),
+                    "gpu_mem_used_gb": round(used, 3),
+                }
+                with open(log_file, "a") as f:
+                    f.write(json.dumps(log_entry) + "\n")
+                print(f"[{datetime.now()}] GPU {gpu_id}: iter={total_iters} | rows={total_rows/1e6:.1f}M | {throughput/1e6:.2f}M/s | mem={used:.2f}GB", flush=True)
+
+            del df
+            cp.get_default_memory_pool().free_all_blocks()
+
+        elapsed = time.time() - start
+        print(f"[{datetime.now()}] GPU {gpu_id}: done | {total_rows/1e6:.1f}M rows | {total_rows/max(elapsed,1)/1e6:.2f}M/s avg", flush=True)
+
+    if __name__ == "__main__":
+        mp.set_start_method("spawn")
+        print("=" * 50)
+        print("GPU ETL Stress Test (RAPIDS/cuDF)")
+        print("=" * 50)
+
+        stop_event = mp.Event()
+
+        def signal_handler(sig, frame):
+            print(f"\n[{datetime.now()}] Shutting down all workers...", flush=True)
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, signal_handler)
+        signal.signal(signal.SIGINT, signal_handler)
+
+        processes = []
+        for i in range(NUM_GPUS):
+            p = mp.Process(target=gpu_worker, args=(i, stop_event))
+            p.start()
+            processes.append(p)
+
+        for p in processes:
+            p.join()
+
+        print(f"[{datetime.now()}] All workers finished", flush=True)
+---
+# ConfigMap: 监控脚本
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: monitor-script
+  namespace: gpu-stress-test
+data:
+  gpu_monitor.sh: |
+    #!/bin/bash
+    INTERVAL=${MONITOR_INTERVAL:-10}
+    LOG_DIR=${LOG_DIR:-"/workspace/logs"}
+    JSON_LOG="${LOG_DIR}/gpu_metrics.jsonl"
+    ALERT_LOG="${LOG_DIR}/alerts.log"
+
+    mkdir -p "$LOG_DIR"
+    echo "[$(date)] GPU Monitor started | interval=${INTERVAL}s"
+
+    cleanup() { echo "[$(date)] Monitor stopped"; exit 0; }
+    trap cleanup SIGTERM SIGINT
+
+    sanitize() { local v="$1"; v=$(echo "$v" | xargs); if [ "$v" = "N/A" ] || [ "$v" = "[N/A]" ] || [ -z "$v" ]; then echo "0"; else echo "$v"; fi; }
+
+    iteration=0
+    while true; do
+        iteration=$((iteration + 1))
+        ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+        raw=$(nvidia-smi --query-gpu=index,name,temperature.gpu,utilization.gpu,utilization.memory,memory.used,memory.total,memory.free,power.draw,power.limit,clocks.current.sm,clocks.max.sm,ecc.errors.corrected.volatile.total,ecc.errors.uncorrected.volatile.total,fan.speed --format=csv,noheader,nounits 2>/dev/null)
+
+        if [ $? -ne 0 ]; then
+            echo "[${ts}] ERROR: nvidia-smi failed!" | tee -a "$ALERT_LOG"
+            sleep "$INTERVAL"
+            continue
+        fi
+
+        while IFS=',' read -r idx name temp gpu_util mem_util mem_used mem_total mem_free power_draw power_limit sm_clock sm_max ecc_corrected ecc_uncorrected fan_speed; do
+            idx=$(sanitize "$idx")
+            temp=$(sanitize "$temp")
+            gpu_util=$(sanitize "$gpu_util")
+            mem_used=$(sanitize "$mem_used")
+            mem_total=$(sanitize "$mem_total")
+            sm_clock=$(sanitize "$sm_clock")
+            sm_max=$(sanitize "$sm_max")
+            ecc_corrected=$(sanitize "$ecc_corrected")
+            ecc_uncorrected=$(sanitize "$ecc_uncorrected")
+            power_draw=$(sanitize "$power_draw")
+            fan_speed=$(sanitize "$fan_speed")
+
+            echo "{\"timestamp\":\"${ts}\",\"gpu\":${idx},\"temp_c\":${temp:-0},\"gpu_util_pct\":${gpu_util:-0},\"mem_used_mb\":${mem_used:-0},\"mem_total_mb\":${mem_total:-0},\"power_w\":${power_draw:-0},\"sm_clock_mhz\":${sm_clock:-0},\"sm_max_mhz\":${sm_max:-0},\"ecc_corrected\":${ecc_corrected:-0},\"ecc_uncorrected\":${ecc_uncorrected:-0},\"fan_speed_pct\":${fan_speed:-0}}" >> "$JSON_LOG"
+
+            if [ "${ecc_uncorrected:-0}" != "0" ] && [ "${ecc_uncorrected}" != "N/A" ]; then
+                echo "[${ts}] CRITICAL: GPU ${idx} uncorrectable ECC errors: ${ecc_uncorrected}" | tee -a "$ALERT_LOG"
+            fi
+            if [ "${temp:-0}" -gt 85 ] 2>/dev/null; then
+                echo "[${ts}] WARNING: GPU ${idx} temp ${temp}°C > 85°C" | tee -a "$ALERT_LOG"
+            fi
+            if [ "${sm_clock:-0}" != "0" ] && [ "${sm_max:-0}" != "0" ] && [ "${sm_clock}" != "N/A" ] && [ "${sm_max}" != "N/A" ]; then
+                if [ "$sm_clock" -lt "$((sm_max * 80 / 100))" ] 2>/dev/null; then
+                    echo "[${ts}] WARNING: GPU ${idx} throttled ${sm_clock}/${sm_max} MHz" | tee -a "$ALERT_LOG"
+                fi
+            fi
+        done <<< "$raw"
+
+        if [ $((iteration % 30)) -eq 0 ]; then
+            echo "[${ts}] samples=${iteration} | log=$(du -sh "$JSON_LOG" 2>/dev/null | cut -f1)"
+        fi
+
+        sleep "$INTERVAL"
+    done
+---
+# Pod: 推理压测 (GPU 0-3)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: inference-stress
+  namespace: gpu-stress-test
+  labels:
+    app: inference-stress
+    component: workload
+spec:
+  nodeName: gensh-worker01
+  runtimeClassName: nvidia
+  restartPolicy: Always
+  containers:
+    - name: inference
+      image: ve1-gz-test-cn-guangzhou.cr.volces.com/test/pytorch:25.04-py3
+      imagePullPolicy: IfNotPresent
+      command: ["python", "/workspace/scripts/inference_loop.py"]
+      env:
+        - name: NUM_GPUS
+          value: "4"
+        - name: BATCH_SIZE
+          value: "32"
+        - name: LOG_INTERVAL
+          value: "100"
+        - name: LOG_FILE
+          value: "/workspace/logs/inference.jsonl"
+      resources:
+        limits:
+          nvidia.com/gpu: "4"
+      volumeMounts:
+        - name: script
+          mountPath: /workspace/scripts
+        - name: logs
+          mountPath: /workspace/logs
+  volumes:
+    - name: script
+      configMap:
+        name: inference-script
+    - name: logs
+      persistentVolumeClaim:
+        claimName: gpu-logs
+---
+# Pod: 数据清洗压测 (GPU 4-7)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: etl-stress
+  namespace: gpu-stress-test
+  labels:
+    app: etl-stress
+    component: workload
+spec:
+  nodeName: gensh-worker01
+  runtimeClassName: nvidia
+  restartPolicy: Always
+  containers:
+    - name: etl
+      image: ve1-gz-test-cn-guangzhou.cr.volces.com/test/rapidsai-base:25.04-cuda12.8-py3.12
+      imagePullPolicy: IfNotPresent
+      command: ["python", "/workspace/scripts/etl_gpu.py"]
+      env:
+        - name: NUM_GPUS
+          value: "4"
+        - name: ROWS_PER_BATCH
+          value: "10000000"
+        - name: LOG_INTERVAL
+          value: "10"
+        - name: LOG_FILE
+          value: "/workspace/logs/etl.jsonl"
+        - name: ETL_MODE
+          value: "single"
+      resources:
+        limits:
+          nvidia.com/gpu: "4"
+      volumeMounts:
+        - name: script
+          mountPath: /workspace/scripts
+        - name: logs
+          mountPath: /workspace/logs
+  volumes:
+    - name: script
+      configMap:
+        name: etl-script
+    - name: logs
+      persistentVolumeClaim:
+        claimName: gpu-logs
+---
+# Pod: GPU 监控
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-monitor
+  namespace: gpu-stress-test
+  labels:
+    app: gpu-monitor
+    component: monitor
+spec:
+  nodeName: gensh-worker01
+  runtimeClassName: nvidia
+  restartPolicy: Always
+  containers:
+    - name: monitor
+      image: ve1-gz-test-cn-guangzhou.cr.volces.com/test/cuda:12.8.0-base-ubuntu22.04
+      imagePullPolicy: IfNotPresent
+      command: ["bash", "/workspace/scripts/gpu_monitor.sh"]
+      env:
+        - name: MONITOR_INTERVAL
+          value: "10"
+        - name: LOG_DIR
+          value: "/workspace/logs"
+      volumeMounts:
+        - name: script
+          mountPath: /workspace/scripts
+        - name: logs
+          mountPath: /workspace/logs
+  volumes:
+    - name: script
+      configMap:
+        name: monitor-script
+    - name: logs
+      persistentVolumeClaim:
+        claimName: gpu-logs

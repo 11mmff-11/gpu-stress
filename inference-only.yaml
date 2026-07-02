@@ -1,0 +1,105 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gpu-stress-test
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: stress-cuda
+  namespace: gpu-stress-test
+data:
+  stress.cu: |
+    #include <cublas_v2.h>
+    #include <cuda_runtime.h>
+    #include <stdio.h>
+    #include <signal.h>
+    #include <time.h>
+
+    volatile int running = 1;
+    void handler(int sig) { running = 0; printf("\nShutting down...\n"); }
+
+    int main() {
+        signal(SIGTERM, handler);
+        signal(SIGINT, handler);
+
+        int dev;
+        cudaDeviceProp prop;
+        cudaGetDevice(&dev);
+        cudaGetDeviceProperties(&prop, dev);
+        printf("GPU: %s (%.1f GB)\n", prop.name, prop.totalGlobalMem / 1073741824.0);
+
+        int N = 4096;
+        size_t bytes = (size_t)N * N * sizeof(float);
+        float *d_A, *d_B, *d_C;
+        cudaMalloc(&d_A, bytes);
+        cudaMalloc(&d_B, bytes);
+        cudaMalloc(&d_C, bytes);
+        printf("Allocated: %.0f MB GPU memory\n", bytes * 3.0 / 1024 / 1024);
+
+        cublasHandle_t handle;
+        cublasCreate(&handle);
+
+        float alpha = 1.0f, beta = 0.0f;
+        int iter = 0;
+        time_t start = time(NULL);
+
+        printf("Starting SGEMM stress test (%dx%d matrix multiply)...\n", N, N);
+        fflush(stdout);
+
+        while (running) {
+            cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                        N, N, N, &alpha, d_A, N, d_B, N, &beta, d_C, N);
+            cudaDeviceSynchronize();
+            iter++;
+            if (iter % 100 == 0) {
+                double elapsed = difftime(time(NULL), start);
+                if (elapsed > 0) {
+                    double tflops = (2.0 * N * N * N * iter) / elapsed / 1e12;
+                    printf("[iter %d] %.2f TFLOPS | %.0fs elapsed\n", iter, tflops, elapsed);
+                    fflush(stdout);
+                }
+            }
+        }
+
+        cublasDestroy(handle);
+        cudaFree(d_A);
+        cudaFree(d_B);
+        cudaFree(d_C);
+        printf("Done. %d iterations total.\n", iter);
+        return 0;
+    }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: inference-stress
+  namespace: gpu-stress-test
+  labels:
+    app: inference-stress
+spec:
+  runtimeClassName: nvidia
+  restartPolicy: Never
+  tolerations:
+    - key: gpu
+      operator: Exists
+      effect: NoSchedule
+  nodeSelector:
+    gpu: "yes"
+  containers:
+    - name: stress
+      image: ve1-gz-test-cn-guangzhou.cr.volces.com/test/pytorch:25.04-py3
+      imagePullPolicy: IfNotPresent
+      command: ["bash", "-c"]
+      args:
+        - cp /workspace/src/stress.cu /tmp/stress.cu && nvcc -o /tmp/stress /tmp/stress.cu -lcublas && /tmp/stress
+      resources:
+        limits:
+          nvidia.com/gpu: "1"
+      volumeMounts:
+        - name: src
+          mountPath: /workspace/src
+  volumes:
+    - name: src
+      configMap:
+        name: stress-cuda

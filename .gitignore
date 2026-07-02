@@ -1,0 +1,16 @@
+# 日志文件
+logs/
+*.jsonl
+*.log
+*.png
+
+# 临时文件
+*.pyc
+__pycache__/
+*.so
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo

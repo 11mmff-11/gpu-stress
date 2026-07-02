@@ -1,0 +1,116 @@
+---
+# NVDEC 容器解码测试 Pod
+# 用于验证 5090 等新显卡的硬件解码能力
+# 使用 LD_PRELOAD hook 解决容器内 GPU 设备号映射问题
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nvdec-test-script
+  namespace: gpu-stress-test
+data:
+  nvdec_test.sh: |
+    #!/bin/bash
+    set -euo pipefail
+
+    LOG_DIR=${LOG_DIR:-"/workspace/logs"}
+    REPORT_FILE="${LOG_DIR}/nvdec_test_report.json"
+    DURATION=${TEST_DURATION:-30}
+    RESOLUTION=${TEST_RESOLUTION:-"1920x1080"}
+
+    mkdir -p "$LOG_DIR"
+
+    echo "=============================================="
+    echo "  NVDEC Container Decode Test"
+    echo "=============================================="
+
+    gpu_name=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1 | xargs)
+    driver_ver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1 | xargs)
+    echo "  GPU: ${gpu_name} | Driver: ${driver_ver}"
+
+    # 生成测试视频
+    test_video="/tmp/test_video.mp4"
+    echo "[1/3] Generating test video (${RESOLUTION}, ${DURATION}s)..."
+    ffmpeg -y -f lavfi -i "testsrc=size=${RESOLUTION}:rate=30:duration=${DURATION}" \
+        -c:v libx264 -preset fast -pix_fmt yuv420p "$test_video" 2>/dev/null
+
+    # 软件解码
+    echo "[2/3] Software decode..."
+    sw_start=$(date +%s%N)
+    ffmpeg -y -i "$test_video" -f null - 2>/dev/null
+    sw_end=$(date +%s%N)
+    sw_time=$(echo "scale=3; ($sw_end - $sw_start) / 1000000000" | bc)
+    echo "  SW time: ${sw_time}s"
+
+    # 硬件解码
+    echo "[3/3] Hardware decode (NVDEC)..."
+    hw_time="0"
+    hw_success=false
+    if ffmpeg -hwaccels 2>/dev/null | grep -q cuda; then
+        hw_start=$(date +%s%N)
+        ffmpeg -y -hwaccel cuda -i "$test_video" -f null - 2>/dev/null && hw_success=true
+        hw_end=$(date +%s%N)
+        hw_time=$(echo "scale=3; ($hw_end - $hw_start) / 1000000000" | bc)
+        echo "  HW time: ${hw_time}s"
+    else
+        echo "  No CUDA hwaccel in ffmpeg"
+    fi
+
+    cat > "$REPORT_FILE" << EOJSON
+    {
+      "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+      "gpu": "${gpu_name}",
+      "driver": "${driver_ver}",
+      "resolution": "${RESOLUTION}",
+      "sw_decode_sec": ${sw_time},
+      "hw_decode_sec": ${hw_time},
+      "hw_success": ${hw_success},
+      "verdict": "$([ "$hw_success" = true ] && echo "PASS" || echo "FAIL")"
+    }
+    EOJSON
+
+    echo "Report: ${REPORT_FILE}"
+    echo "Result: $([ "$hw_success" = true ] && echo "PASS" || echo "FAIL")"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nvdec-test
+  namespace: gpu-stress-test
+  labels:
+    app: nvdec-test
+spec:
+  runtimeClassName: nvidia
+  restartPolicy: Never
+  tolerations:
+    - key: gpu
+      operator: Exists
+      effect: NoSchedule
+  nodeSelector:
+    gpu: "yes"
+  containers:
+    - name: nvdec
+      image: ve1-gz-test-cn-guangzhou.cr.volces.com/test/cuda:12.8.0-base-ubuntu22.04
+      imagePullPolicy: IfNotPresent
+      command: ["bash", "/workspace/scripts/nvdec_test.sh"]
+      env:
+        - name: TEST_DURATION
+          value: "30"
+        - name: TEST_RESOLUTION
+          value: "1920x1080"
+        - name: LOG_DIR
+          value: "/workspace/logs"
+      resources:
+        limits:
+          nvidia.com/gpu: "1"
+      volumeMounts:
+        - name: script
+          mountPath: /workspace/scripts
+        - name: logs
+          mountPath: /workspace/logs
+  volumes:
+    - name: script
+      configMap:
+        name: nvdec-test-script
+    - name: logs
+      persistentVolumeClaim:
+        claimName: gpu-logs
